@@ -2,8 +2,8 @@ name: CI
 
 # Unified CI pipeline.
 # Consolidates: Smoke Test (build), ESLint & Prettier (lint),
-# Jest Tests, Cypress E2E, and Security Scans into a single workflow,
-# plus commit-message linting (commitlint).
+# Jest Tests, Coverage delta, Cypress E2E, and Security Scans into a single
+# workflow, plus commit-message linting (commitlint).
 #
 # Trigger note: uses `pull_request` (NOT pull_request_target) so untrusted
 # fork code is never executed with repository secrets or a write-scoped token.
@@ -236,10 +236,19 @@ jobs:
                   fi
               shell: bash
 
-            # There is no fixed coverage minimum here. coverage-delta.yml fails the
-            # pull request if coverage drops by more than 0.1 percentage points.
+            # There is no fixed coverage minimum here. The coverage-delta job below
+            # fails the pull request if coverage drops by more than 0.1 percentage points.
             - name: Run Jest with coverage
               run: npm test -- --coverage --ci --json --outputFile="${{ runner.temp }}/jest-results.json"
+
+            # Reused by coverage-delta to avoid running Jest a second time.
+            - name: Upload PR coverage summary
+              if: github.event_name == 'pull_request' && github.actor != 'renovate[bot]'
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+              with:
+                  name: pr-coverage-summary
+                  path: coverage/coverage-summary.json
+                  retention-days: 1
 
             # Upload to Codecov for the PR-vs-base coverage diff + status check.
             # NOTE: secrets (CODECOV_TOKEN) are NOT available to pull_request runs
@@ -276,6 +285,170 @@ jobs:
                   path: ${{ runner.temp }}/jest-failure-manifest.json
                   retention-days: 14
                   if-no-files-found: ignore
+
+    # ----------------------------------------------------------------------
+    # Coverage delta vs base branch
+    # ----------------------------------------------------------------------
+    coverage-base:
+        name: Coverage – base branch
+        runs-on: ubuntu-26.04
+        if: github.event_name == 'pull_request' && github.actor != 'renovate[bot]'
+        timeout-minutes: 30
+        steps:
+            - name: Checkout base branch
+              uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+              with:
+                  ref: ${{ github.event.pull_request.base.sha }}
+                  persist-credentials: false
+
+            - name: Setup Node.js
+              uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+              with:
+                  node-version: "22"
+                  cache: "npm"
+
+            - name: Install dependencies
+              run: npm ci
+              shell: bash
+
+            - name: Run Jest with coverage
+              id: base_jest
+              continue-on-error: true
+              run: |
+                  npx jest --coverage --coverageReporters=json-summary --ci \
+                      --passWithNoTests
+              shell: bash
+
+            - name: Report base test failures
+              if: steps.base_jest.outcome == 'failure'
+              run: |
+                  echo "::warning::Base-branch Jest failed; checking whether coverage was still generated."
+                  test -s coverage/coverage-summary.json
+              shell: bash
+
+            - name: Upload base coverage summary
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+              with:
+                  name: base-coverage-summary
+                  path: coverage/coverage-summary.json
+                  retention-days: 1
+
+    coverage-delta:
+        name: Coverage delta vs base
+        runs-on: ubuntu-26.04
+        needs: [coverage-base, test]
+        if: always() && github.event_name == 'pull_request' && github.actor != 'renovate[bot]'
+        timeout-minutes: 5
+        steps:
+            - name: Fail if measurement jobs did not succeed
+              if: |
+                  needs.coverage-base.result != 'success' ||
+                  needs.test.result != 'success'
+              run: |
+                  echo "coverage-base result: ${{ needs.coverage-base.result }}"
+                  echo "test          result: ${{ needs.test.result }}"
+                  echo ""
+                  echo "One or both measurement jobs did not succeed."
+                  echo "Coverage comparison cannot be performed."
+                  exit 1
+              shell: bash
+
+            - name: Download base coverage summary
+              uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+              with:
+                  name: base-coverage-summary
+                  path: base
+
+            - name: Download PR coverage summary
+              uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+              with:
+                  name: pr-coverage-summary
+                  path: pr
+
+            - name: Compare coverage metrics
+              run: |
+                  node - <<'EOF'
+                  const fs = require("fs");
+
+                  const base = JSON.parse(fs.readFileSync("base/coverage-summary.json")).total;
+                  const pr   = JSON.parse(fs.readFileSync("pr/coverage-summary.json")).total;
+
+                  const THRESHOLD_PP  = 0.1;
+                  const THRESHOLD_INT = Math.round(THRESHOLD_PP * 100); // 10 hundredths
+
+                  const metrics = ["statements", "branches", "functions", "lines"];
+                  let failed = false;
+
+                  console.log("\nCoverage delta report (threshold: -" + THRESHOLD_PP + " pp)");
+                  console.log("-".repeat(66));
+                  console.log(
+                      "Metric".padEnd(14),
+                      "Base %".padStart(8),
+                      "PR %".padStart(8),
+                      "Delta".padStart(8),
+                      "Status".padStart(18)
+                  );
+                  console.log("-".repeat(66));
+
+                  for (const m of metrics) {
+                      const baseTotal   = base[m].total;
+                      const baseCovered = base[m].covered;
+                      const prTotal     = pr[m].total;
+                      const prCovered   = pr[m].covered;
+
+                      const basePct = base[m].pct;
+                      const prPct   = pr[m].pct;
+
+                      if (baseTotal === 0 || prTotal === 0) {
+                          console.log(
+                              m.padEnd(14),
+                              String(basePct).padStart(8),
+                              String(prPct).padStart(8),
+                              "+0.00%".padStart(8),
+                              "N/A (empty)".padStart(18)
+                          );
+                          continue;
+                      }
+
+                      // Integer hundredths of a pp to avoid float/rounding errors.
+                      const numerator   = (prCovered * baseTotal - baseCovered * prTotal) * 10000;
+                      const denominator = prTotal * baseTotal;
+                      const deltaInt    = Math.round(numerator / denominator);
+
+                      const deltaPct = prPct - basePct;
+                      const deltaStr = (deltaPct >= 0 ? "+" : "") + deltaPct.toFixed(2) + "%";
+
+                      const regressed = deltaInt < -THRESHOLD_INT;
+                      const status    = regressed
+                          ? "FAIL (> -" + THRESHOLD_PP + " pp)"
+                          : (deltaInt < 0 ? "WARN (minor drop)" : "OK");
+
+                      console.log(
+                          m.padEnd(14),
+                          String(basePct).padStart(8),
+                          String(prPct).padStart(8),
+                          deltaStr.padStart(8),
+                          status.padStart(18)
+                      );
+
+                      if (regressed) failed = true;
+                  }
+
+                  console.log("-".repeat(66));
+
+                  if (failed) {
+                      console.error(
+                          "\nOne or more coverage metrics dropped by more than " +
+                          THRESHOLD_PP + " pp compared to the base branch." +
+                          "\nPlease add tests to cover the new code, or adjust the PR so" +
+                          "\ncoverage does not regress."
+                      );
+                      process.exit(1);
+                  }
+
+                  console.log("\nAll coverage metrics are within the allowed threshold.");
+                  EOF
+              shell: bash
 
     # ----------------------------------------------------------------------
     # Stryker mutation testing (mathutils.js)
@@ -406,7 +579,7 @@ jobs:
     # failed or was cancelled; without it the job would be skipped, and
     # GitHub counts a skipped required check as passing.
     #
-    # Mutation testing and the dependency audit report separately.
+    # Mutation testing, coverage delta, and the dependency audit report separately.
     ci-passed:
         name: CI passed
         runs-on: ubuntu-26.04
